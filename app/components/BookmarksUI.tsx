@@ -1,50 +1,118 @@
 "use client";
 
 import { Bookmark, bookmarkCreate } from "@/types/bookmarkTypes";
-import { ChangeEvent, MouseEvent, useEffect, useState } from "react";
+import { ChangeEvent, MouseEvent, useEffect, useRef, useState } from "react";
 import type { Session } from "next-auth";
 import toast from "react-hot-toast";
 import { createBookmark, deleteBookmark, editBookmark, getBookmarkData } from "@/helpers/bookmarkApiClient";
-
-const MOCK_BOOKMARKS = [
-  { id: "1", url: "https://github.com", title: "GitHub", description: "Code hosting" },
-  { id: "2", url: "https://stackoverflow.com", title: "Stack Overflow", description: "Q&A for developers" },
-  { id: "3", url: "https://nextjs.org", title: "Next.js", description: "React framework" },
-];
+import { supabase } from "@/lib/supabase";
 
 type Props = { session: Session };
 
 export default function BookmarksUI({ session }: Props) {
+  const userId = (session?.user as { id?: string })?.id;
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editingBookmark, setEditingBookmark] = useState<Bookmark | null>(null);
   const [editFormData, setEditFormData] = useState({ title: "", url: "" });
-  const [bookmarkData,setBookmarkData] = useState<bookmarkCreate>({
-    url:'',
-    title:''
-  })
-  const[refreshTrigger,setRefreshTrigger] = useState(0)
-  const [bookmarkRecords,setBookmarkRecords] = useState<Bookmark[]>([])
+  const [bookmarkData, setBookmarkData] = useState<bookmarkCreate>({
+    url: "",
+    title: "",
+  });
+  const [bookmarkRecords, setBookmarkRecords] = useState<Bookmark[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
+  const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const BOOKMARKS_SYNC_CHANNEL = "bookmarks-sync";
 
-  useEffect(()=>{
-    const fetchBookmarkData = async () => {
-      setLoading(true);
-      setError(false);
+  const fetchBookmarkData = async () => {
+    setLoading(true);
+    setError(false);
+    const res = await getBookmarkData();
+    if (res.success) {
+      setBookmarkRecords(res.data || []);
+    } else {
+      setError(true);
+    }
+    setLoading(false);
+  };
 
-      const res = await getBookmarkData();
+  useEffect(() => {
+    fetchBookmarkData();
+  }, []);
 
-      if (res.success) {
-        setBookmarkRecords(res.data || []);
-      } else {
-        setError(true);
-      }
-
-      setLoading(false);
+  useEffect(() => {
+    const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(BOOKMARKS_SYNC_CHANNEL) : null;
+    if (!bc) return;
+    const onMessage = () => fetchBookmarkData();
+    bc.addEventListener("message", onMessage);
+    return () => {
+      bc.removeEventListener("message", onMessage);
+      bc.close();
     };
-    fetchBookmarkData()
-  },[refreshTrigger])
+  }, []);
+
+  useEffect(() => {
+    if (!userId) return;
+
+    const filter = `user_id=eq.${userId}`;
+
+    const channel = supabase
+      .channel(`bookmarks:${userId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "bookmarks",
+          filter,
+        },
+        (payload: { new: Bookmark }) => {
+          setBookmarkRecords((prev) => [payload.new, ...prev]);
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "bookmarks",
+          filter,
+        },
+        (payload: { new: Bookmark }) => {
+          const updated = payload.new;
+          setBookmarkRecords((prev) =>
+            prev.map((b) => (b.id === updated.id ? updated : b))
+          );
+          setEditingBookmark((current) =>
+            current?.id === updated.id ? updated : current
+          );
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "DELETE",
+          schema: "public",
+          table: "bookmarks",
+        },
+        (payload: { old: { id?: string } }) => {
+          const id = payload.old?.id;
+          if (id) {
+            setBookmarkRecords((prev) => prev.filter((b) => b.id !== id));
+            setEditingBookmark((current) => (current?.id === id ? null : current));
+          }
+        }
+      )
+      .subscribe();
+
+    channelRef.current = channel;
+
+    return () => {
+      supabase.removeChannel(channel);
+      channelRef.current = null;
+    };
+  }, [userId]);
 
   const inputChangeHandler = (e: ChangeEvent<HTMLInputElement>) => {  
     const {name,value} = e.target
@@ -58,16 +126,21 @@ export default function BookmarksUI({ session }: Props) {
       toast.error("Title and url is required!")
       return;
     }
-    try{
-      const res = await createBookmark({ ...bookmarkData, user_id: (session?.user as { id?: string })?.id })
-      console.log("Res",res)
-      if(res?.success){
-        setBookmarkData({title:'',url:''})
-        setShowAddModal(false)
-        setRefreshTrigger((prev)=>prev+1)
+    try {
+      const res = await createBookmark({ ...bookmarkData, user_id: userId });
+      if (res?.success) {
+        setBookmarkData({ title: "", url: "" });
+        setShowAddModal(false);
+        const newOne = Array.isArray(res.data) && res.data.length ? res.data[0] : null;
+        if (newOne) {
+          setBookmarkRecords((prev) => [newOne as Bookmark, ...prev]);
+        }
+        if (typeof BroadcastChannel !== "undefined") {
+          new BroadcastChannel(BOOKMARKS_SYNC_CHANNEL).postMessage("refresh");
+        }
         return;
       }
-    }catch(err){
+    } catch (err) {
       console.log("Err",err)
       throw err;
     }
@@ -78,6 +151,10 @@ export default function BookmarksUI({ session }: Props) {
       const res = await deleteBookmark(id);
       if (res?.success) {
         setBookmarkRecords((prev) => prev.filter((b) => b.id !== id));
+        setEditingBookmark((current) => (current?.id === id ? null : current));
+        if (typeof BroadcastChannel !== "undefined") {
+          new BroadcastChannel(BOOKMARKS_SYNC_CHANNEL).postMessage("refresh");
+        }
       }
     } catch (err) {
       throw err;
@@ -115,6 +192,9 @@ export default function BookmarksUI({ session }: Props) {
         setShowEditModal(false);
         setEditingBookmark(null);
         setEditFormData({ title: "", url: "" });
+        if (typeof BroadcastChannel !== "undefined") {
+          new BroadcastChannel(BOOKMARKS_SYNC_CHANNEL).postMessage("refresh");
+        }
       }
     } catch (err) {
       throw err;
@@ -145,7 +225,7 @@ export default function BookmarksUI({ session }: Props) {
         <div className="text-center">
           <p className="text-red-600 dark:text-red-400 mb-4">Failed to load bookmarks</p>
           <button
-            onClick={() => setRefreshTrigger(prev => prev + 1)}
+            onClick={() => fetchBookmarkData()}
             className="px-4 py-2 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700"
           >
             Try Again

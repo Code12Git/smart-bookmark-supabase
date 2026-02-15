@@ -17,5 +17,10 @@ create policy "Profiles are viewable by anyone"
   on public.bookmarks for select
   using (true);
 
--- Step 2: Refresh the schema cache so the API sees the table immediately
+-- Step 2: Enable Realtime for this table (so the app can show live CRUD updates per user)
+-- In Supabase: Database → Replication → add "bookmarks" to supabase_realtime publication.
+-- Or run:
+-- alter publication supabase_realtime add table public.bookmarks;
+
+-- Step 3: Refresh the schema cache so the API sees the table immediately
 notify pgrst, 'reload schema';
